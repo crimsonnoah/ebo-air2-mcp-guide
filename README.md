@@ -8,6 +8,18 @@
 
 这个项目记录一套已经在 **EBO Air 2** 上实际验证过的方案，让支持 MCP 的 AI 客户端通过一个受保护的桥接服务控制机器人。
 
+## 快速上手：典型操作顺序
+
+部署完成后，每次与 EBO 互动建议按以下顺序操作：
+
+1. **唤醒** → 调用 `ebo_wake` 唤醒机器人（充电座上会自动脱离）
+2. **查看** → 调用 `ebo_look` 确认机器人已唤醒、画面清晰、地面安全
+3. **操作** → 移动（`ebo_move`）、说话（`ebo_say`）、表情（`ebo_expression`）、动作（`ebo_action`）等
+4. **回充** → 用完后调用 `ebo_dock` 让机器人回到充电座
+
+> [!TIP]
+> 如果跳过 `ebo_wake` 直接调用 `ebo_look`，可能拿到休眠前的旧画面或黑屏。先唤醒、再查看是最可靠的流程。
+
 ## 从这里开始
 
 - [完整部署教程](docs/deployment-guide.md)
@@ -118,6 +130,18 @@ Cloud-hosted clients cannot reach a local 127.0.0.1 endpoint. Use authenticated 
 ### Safety
 
 This is an unofficial project. Test movement on a flat, open floor away from stairs and edges. Keep the robot supervised while validating a new installation. Software stop is not a hardware emergency stop.
+
+## Quick start: typical workflow
+
+After deployment, follow this order each time you interact with EBO:
+
+1. **Wake** → call `ebo_wake` to wake the robot (auto-undocks from charger)
+2. **Look** → call `ebo_look` to confirm the robot is awake, the frame is fresh, and the floor is clear
+3. **Operate** → move (`ebo_move`), speak (`ebo_say`), expressions (`ebo_expression`), actions (`ebo_action`), etc.
+4. **Dock** → call `ebo_dock` when done to send the robot back to its charger
+
+> [!TIP]
+> Skipping `ebo_wake` and calling `ebo_look` directly may return a stale frame or black screen from before sleep. Wake first, then look — this is the most reliable workflow.
 
 ## Start here
 
