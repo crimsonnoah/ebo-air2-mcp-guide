@@ -12,8 +12,9 @@ This directory adds the features verified during the EBO Air 2 project:
 - twelve Skill Expressions
 - Fish Audio WAV TTS through the existing RTC talk channel
 - a continuous faster-whisper microphone listener
+- auto-standby guard: the bridge leaves the Agora session after 5 minutes of inactivity so the robot can sleep, and housekeeping commands from the ASR listener no longer prevent or interrupt standby
 
-The drop-in MCP file is based on upstream `Playcolors-co/ha-enabot` version 0.26.100, file SHA `54cf4195ac5fc8c75f7719a63cc7e08e39cefcca`. Review changes carefully before applying it to a later upstream release.
+The drop-in MCP file is based on upstream `Playcolors-co/ha-enabot` version 0.26.100, file SHA `54cf4195ac5fc8c75f7719a63cc7e08e39cefcca`. The bridge patch (`bridge-air2.patch`) is based on the same upstream, file SHA `fbe5cf1120203ec1b2a7354bff08a8616e399132`. Review changes carefully before applying them to a later upstream release.
 
 ## 1. Install the MCP extension
 
@@ -252,13 +253,45 @@ Tested latency-oriented defaults:
 
 Non-empty partial PCM frames are padded with silence. Only a zero-byte frame triggers recovery. After repeated empty streams, the listener cycles microphone listen off/on without unnecessarily rebuilding a healthy RTC session.
 
-## 5. Roll back
+## 5. Auto-standby guard
 
-Stop the container, restore the timestamped `ebo_mcp.py.backup-*` file, and rebuild:
+The upstream bridge already has auto-standby: after `EBO_STANDBY_TIMEOUT` seconds
+(default 300 = 5 minutes) with no commands, it leaves the Agora session so the
+robot can sleep. However, the upstream code resets its idle timer on **every** MQTT
+command, including the periodic `camera/set on` and `listen/set on` that the ASR
+listener sends to maintain its audio channel. This means the robot never actually
+reaches the timeout while the listener is running.
+
+The bridge patch (`patches/bridge-air2.patch`) fixes this:
+
+1. `camera/set` and `listen/set` no longer reset the idle timer.
+2. During standby, `camera/set on` is a no-op — the bridge does not reconnect.
+3. Only a deliberate user command (move, wake, laser, etc.) exits standby and
+   reconnects the session.
+
+The ASR listener already handles a disconnected RTSP stream gracefully: after
+repeated empty streams it cycles `listen off/on` rather than rebuilding the
+entire RTC session, and during standby those commands are harmlessly ignored.
+
+Configure the timeout through `data/options.json`:
+
+```json
+{
+  "standby_after_minutes": 5
+}
+```
+
+Or the environment variable `EBO_STANDBY_TIMEOUT` (seconds). Set to `0` to
+disable auto-standby entirely.
+
+## 6. Roll back
+
+Stop the container, restore the timestamped backup files, and rebuild:
 
 ```bash
 cd /opt/ha-enabot
 cp ebo/ebo_mcp.py.backup-YYYYMMDD-HHMMSS ebo/ebo_mcp.py
+cp ebo/ebo_bridge.py.backup-YYYYMMDD-HHMMSS ebo/ebo_bridge.py   # if patched
 docker compose up -d --build ebo-engine
 ```
 

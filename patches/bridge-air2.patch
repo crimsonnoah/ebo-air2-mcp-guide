@@ -1,0 +1,156 @@
+diff --git a/ebo/ebo_bridge.py b/ebo/ebo_bridge.py
+index e74e2ec..5600547 100644
+--- a/ebo/ebo_bridge.py
++++ b/ebo/ebo_bridge.py
+@@ -200,6 +200,7 @@ class Bridge:
+         if self._ui.get("imageStyle") is not None:
+             self.settings["imageStyle"] = self._ui["imageStyle"]
+         self._last_activity = time.time()   # last user command (drives auto-standby)
++        self._standby = False                # True while auto-standby is active
+         self._route_rec = False          # True while recording a route (teach-by-driving)
+         self._route_pending = None       # RouteDataInfo from 103206, awaiting a name + save
+         # Route/patrol support is model-dependent: the EBO Air 2 firmware ignores these opcodes (the
+@@ -699,6 +700,33 @@ class Bridge:
+                         n += 1
+                         time.sleep(0.02)
+                     log("[talk] done — %d frames (~%.1fs)" % (n, n * 0.02))
++                    if not live:
++                        # Air 2 needs a complete push-to-talk and publish cycle
++                        # for each separate clip.
++                        try:
++                            for _ in range(10):
++                                sender.send_audio_pcm_data(self._mk_pcm(silence))
++                                time.sleep(0.02)
++                            self.send(OP_AUDIO_TALK, {"type": 1, "open": 0})
++                            self.rtc.unpublish_audio()
++                            log("[talk] push-to-talk released; audio unpublished")
++                        except Exception as e:
++                            log("[talk] release error:", e)
++
++                        with self._talk_lock:
++                            more_queued = bool(self._tx_queue)
++                            if not more_queued:
++                                self._tx_run = False
++
++                        if not more_queued:
++                            return
++
++                        try:
++                            self.send(OP_AUDIO_TALK, {"type": 1, "open": 1})
++                            self.rtc.publish_audio()
++                            log("[talk] audio republished for queued clip")
++                        except Exception as e:
++                            log("[talk] republish error:", e)
+                     if live and n == 0 and not self._talk_stop and tries > 1 \
+                             and time.time() - _t0 < 10:
+                         time.sleep(0.8)          # publisher not up yet — try again shortly
+@@ -887,6 +915,8 @@ class Bridge:
+         #   - connected AND streaming  -> already awake -> just make sure the feed is on (no rejoin,
+         #                                 so re-asserting camera/on as a keep-alive won't blip video)
+         if on:
++            if getattr(self, "_standby", False):
++                return
+             streaming = bool(self.video and self.video.is_streaming())
+             if not self.connected:
+                 self.set_connected(True)
+@@ -1040,6 +1070,13 @@ class Bridge:
+         t0 = time.perf_counter()
+         try:
+             r, _ = rtm.publish(self.s["robot_rtm"], payload, self._opts())
++            if mid in (OP_MOVE, OP_SET_SPEED):
++                try:
++                    log("[tx-diag] id=%s rc=%s payload=%s" % (
++                        mid, r, payload.decode("utf-8", "replace")
++                    ), level="debug")
++                except Exception:
++                    pass
+         except Exception as e:
+             log("[!] publish %s error: %s" % (mid, e))
+             return
+@@ -1153,6 +1190,7 @@ class Bridge:
+ 
+     def control_loop(self):
+         """Heartbeat every 2 s; movement at 10 Hz only while there's an active vector."""
++        log("[move-diag] control loop started", level="debug")
+         last_beat = 0.0
+         last_idle_check = 0.0
+         was_moving = False
+@@ -1172,6 +1210,7 @@ class Bridge:
+                     log("[standby] idle for %d min — leaving the session so the robot can sleep"
+                         % (idle / 60))
+                     self._last_activity = now      # don't re-trigger immediately
++                    self._standby = True
+                     try:
+                         self.set_connected(False)
+                     except Exception as e:
+@@ -1184,20 +1223,37 @@ class Bridge:
+                     self.vec_deadline = 0.0
+                 v = dict(self.vec)
+                 moving = any(v[k] for k in ("lx", "ly", "rx", "ry"))
+-            if moving:
+-                self.send(OP_MOVE, v)          # stream the vector at 10 Hz
+-                was_moving = True
+-            elif was_moving:
+-                self.send(OP_MOVE, v)          # one final zero = stop
+-                was_moving = False
++
++                # Enqueue while holding the state lock. This prevents a stale moving
++                # vector copied before ebo_stop from being queued after its zero frame.
++                if moving:
++                    self.send(OP_MOVE, v)
++                    was_moving = True
++                elif was_moving:
++                    self.send(OP_MOVE, v)
++                    was_moving = False
+             time.sleep(0.1)
+ 
+     def set_move(self, lx=0, ly=0, rx=0, ry=0, hold=0.6, buttons=0):
+         # buttons = the control scheme the robot should use (1 = dual-stick: independent throttle + a
+         # CONTINUOUS turn; 0 = single joystick: the vector is a heading). The panel picks it per control.
++        stopping = not any((lx, ly, rx, ry))
+         with self.lock:
++            # A zero vector must use the same control scheme as the active move.
++            if stopping:
++                buttons = self.vec.get("buttons", buttons)
+             self.vec = {"lx": lx, "ly": ly, "rx": rx, "ry": ry, "buttons": int(buttons)}
+-            self.vec_deadline = time.time() + hold if any((lx, ly, rx, ry)) else 0
++            self.vec_deadline = time.time() + hold if not stopping else 0
++
++            if stopping:
++                # Discard any unsent moving vector, then enqueue zero immediately.
++                with self._move_lock:
++                    self._latest_move = None
++                self.send(OP_MOVE, dict(self.vec))
++
++        log("[move-diag] set_move vector=%s deadline=%.3f" % (
++            self.vec, self.vec_deadline
++        ), level="debug")
+ 
+     def _set_motion(self, field, value):
+         """Change one MotionSettings field and re-send the WHOLE object (opcode 103023) — the robot
+@@ -1616,7 +1672,10 @@ class Bridge:
+         payload = msg.payload.decode("utf-8", "replace").strip()
+         # Any command from you counts as "someone is using the robot" and postpones auto-standby.
+         # (Driving in fullscreen re-asserts camera/on every ~20 s, so it stays awake while you drive.)
+-        self._last_activity = time.time()
++        if not (topic.endswith("/camera/set") or topic.endswith("/listen/set")):
++            self._last_activity = time.time()
++            if getattr(self, "_standby", False):
++                self._standby = False
+         # If you take control back by driving, cancel the "sleep once docked" intent.
+         if ("/move" in topic or topic.endswith("/joystick")) and getattr(self, "_sleep_on_dock", 0):
+             self._sleep_on_dock = 0
+@@ -1790,7 +1849,12 @@ class Bridge:
+             elif topic.endswith("/ai_track"):
+                 self.send(OP_AI_TRACK, {"mode": 0, "trackTarget": 7})
+             elif topic.endswith("/motion/set"):
+-                self.send(OP_PLAY_MOTION, {"cycleMode": 0, "moveId": int(float(payload))})
++                self.send(103003, {
++                    "cycleMode": 0,
++                    "moveIds": [int(float(payload))],
++                    "voiceIds": [],
++                    "emojiIds": [],
++                })
+             elif topic.endswith("/voice/set"):
+                 self.send(OP_PLAY_VOICE, {"cycleMode": 0, "voiceId": int(float(payload))})
+             elif topic.endswith("/ai_ask"):
